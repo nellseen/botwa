@@ -12,13 +12,25 @@ const {
     makeInMemoryStore,
     jidDecode,
     makeCacheableSignalKeyStore,
-    Browsers
+    Browsers,
+    MessageRetryManager
 } = require("@itsliaaa/baileys");
 const pino = require('pino');
 const EventEmitter = require('events');
 const fs = require('fs');
 const { smsg } = require('../lib/myfunc');
 const logger = require('../lib/logger');
+
+// Compatibility fix: @itsliaaa/baileys calls messageRetryManager.flushAll() on socket end,
+// while MessageRetryManager only implements clear().
+if (MessageRetryManager && MessageRetryManager.prototype && typeof MessageRetryManager.prototype.flushAll !== 'function') {
+    MessageRetryManager.prototype.flushAll = function flushAll() {
+        if (typeof this.clear === 'function') {
+            return this.clear();
+        }
+        return undefined;
+    };
+}
 
 // Keep Baileys warnings and errors visible while suppressing verbose protocol logs.
 const baileysLogger = pino({ level: 'warn' });
@@ -162,6 +174,7 @@ class WhatsAppSession extends EventEmitter {
 
                     if (statusCode === DisconnectReason.loggedOut) reasonText = 'Sesi di-logout dari WhatsApp (401)';
                     else if (statusCode === DisconnectReason.restartRequired) reasonText = 'WhatsApp meminta restart koneksi (515)';
+                    else if (statusCode === DisconnectReason.connectionClosed) reasonText = 'Koneksi ditutup sementara oleh WhatsApp (428)';
                     else if (statusCode === DisconnectReason.timedOut) reasonText = 'Koneksi timeout (408)';
                     else if (statusCode === DisconnectReason.connectionLost) reasonText = 'Koneksi jaringan terputus';
                     else if (statusCode === DisconnectReason.badSession) reasonText = 'Data sesi corrupt (500)';
@@ -171,6 +184,10 @@ class WhatsAppSession extends EventEmitter {
                     else if (statusCode) reasonText = `Error Code ${statusCode}`;
 
                     this.lastDisconnectReason = { reason: reasonText, statusCode };
+                    if (this.manualDisconnect) {
+                        this.updateStatus('OFFLINE', { reason: 'Disconnect manual' });
+                        return;
+                    }
                     logger.warn('WHATSAPP', `[${this.sessionId}] Connection closed: ${reasonText} (statusCode=${statusCode || 'unknown'})`);
 
                     if (statusCode === DisconnectReason.loggedOut) {
@@ -179,8 +196,6 @@ class WhatsAppSession extends EventEmitter {
                     } else if (statusCode === DisconnectReason.connectionReplaced) {
                         this.updateStatus('CONFLICT', { reason: reasonText, statusCode });
                         this.disconnect({ updateStatus: false });
-                    } else if (this.manualDisconnect) {
-                        this.updateStatus('OFFLINE', { reason: 'Disconnect manual' });
                     } else {
                         this.updateStatus('RECONNECTING', { reason: reasonText, statusCode });
                         this.handleReconnect(statusCode);
@@ -395,6 +410,7 @@ class WhatsAppSession extends EventEmitter {
 
             logger.info('WHATSAPP', `[${this.sessionId}] Reconnecting in ${delay}ms (Attempt ${this.reconnectAttempts}/${this.maxReconnect})`);
             this.reconnectTimer = setTimeout(() => this.connect(), delay);
+            if (this.reconnectTimer.unref) this.reconnectTimer.unref();
         } else {
             logger.warn('WHATSAPP', `[${this.sessionId}] Max reconnect attempts reached.`);
             this.updateStatus('OFFLINE', { reason: 'Maksimum percobaan koneksi tercapai. Silakan coba sambungkan kembali manual.' });

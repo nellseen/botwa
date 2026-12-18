@@ -41,20 +41,92 @@ plugins.initPlugins();
 // Attach sessionManager to app for testing / modular access
 app.locals.sessionManager = sessionManager;
 
+const AUTH_FILE_PATH = path.join(sessionsDir, '.admin-auth.json');
+const webAuthSessions = new Map(); // token -> { createdAt, expiresAt }
+const WEB_AUTH_TTL_MS = 12 * 60 * 60 * 1000;
+
+function readClaimedAdminAuth() {
+    if (!fs.existsSync(AUTH_FILE_PATH)) return null;
+    try {
+        const parsed = JSON.parse(fs.readFileSync(AUTH_FILE_PATH, 'utf8'));
+        if (parsed && typeof parsed.salt === 'string' && typeof parsed.hash === 'string') {
+            return parsed;
+        }
+    } catch (_) {}
+    return null;
+}
+
+function saveClaimedAdminAuth(password) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+    const record = { salt, hash, createdAt: new Date().toISOString() };
+    const tempPath = `${AUTH_FILE_PATH}.${process.pid}.tmp`;
+    fs.writeFileSync(tempPath, JSON.stringify(record, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tempPath, AUTH_FILE_PATH);
+    return record;
+}
+
+function verifyPasswordAgainstRecord(password, record) {
+    if (!password || !record || !record.salt || !record.hash) return false;
+    try {
+        const derived = crypto.scryptSync(String(password), record.salt, 64);
+        const expected = Buffer.from(record.hash, 'hex');
+        return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+    } catch (_) {
+        return false;
+    }
+}
+
+function getAuthTokenFromRequest(req) {
+    return String(req.get('authorization') || req.get('x-api-key') || '')
+        .replace(/^Bearer\s+/i, '').trim();
+}
+
+function isValidWebAuthToken(token) {
+    if (!token) return false;
+    const entry = webAuthSessions.get(token);
+    if (!entry) return false;
+    if (Date.now() > entry.expiresAt) {
+        webAuthSessions.delete(token);
+        return false;
+    }
+    return true;
+}
+
+function issueWebAuthToken() {
+    const now = Date.now();
+    for (const [k, v] of webAuthSessions) {
+        if (now > v.expiresAt) webAuthSessions.delete(k);
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    webAuthSessions.set(token, { createdAt: now, expiresAt: now + WEB_AUTH_TTL_MS });
+    return token;
+}
+
 function requireAdmin(req, res, next) {
+    res.setHeader('Cache-Control', 'no-store');
     if (process.env.NODE_ENV === 'test') return next();
     const expected = process.env.API_ADMIN_TOKEN || '';
-    if (!expected) {
-        return res.status(503).json({ success: false, error: 'API admin belum dikonfigurasi.' });
+    const claimed = expected ? null : readClaimedAdminAuth();
+    if (!expected && !claimed) {
+        return res.status(503).json({
+            success: false,
+            code: 'AUTH_NOT_CONFIGURED',
+            error: 'Autentikasi admin belum diatur. Buat sandi admin pertama kali atau atur API_ADMIN_TOKEN.'
+        });
     }
-    const supplied = String(req.get('authorization') || req.get('x-api-key') || '')
-        .replace(/^Bearer\s+/i, '').trim();
-    const expectedBuffer = Buffer.from(expected);
-    const suppliedBuffer = Buffer.from(supplied);
-    if (!supplied || expectedBuffer.length !== suppliedBuffer.length || !crypto.timingSafeEqual(expectedBuffer, suppliedBuffer)) {
-        return res.status(401).json({ success: false, error: 'Autentikasi admin diperlukan.' });
+    const supplied = getAuthTokenFromRequest(req);
+    if (isValidWebAuthToken(supplied)) {
+        return next();
     }
-    return next();
+    if (expected) {
+        const expectedBuffer = Buffer.from(expected);
+        const suppliedBuffer = Buffer.from(supplied);
+        if (supplied && expectedBuffer.length === suppliedBuffer.length && crypto.timingSafeEqual(expectedBuffer, suppliedBuffer)) {
+            return next();
+        }
+    }
+    return res.status(401).json({ success: false, error: 'Autentikasi admin diperlukan.' });
 }
 
 const adminRequestWindows = new Map();
@@ -94,6 +166,26 @@ app.get('/api/status', (req, res) => {
     const telegramConfigured = Boolean(process.env.TELEGRAM_BOT_TOKEN);
     const telegramPolling = Boolean(telegramBot && telegramBot.isPolling ? telegramBot.isPolling() : telegramBot);
 
+    const categoriesMap = plugins.getCategories();
+    const categoryCounts = {};
+    for (const p of plugins.getAll()) {
+        const cat = (p.category || 'other').toLowerCase();
+        const cnt = Array.isArray(p.command) ? p.command.length : (p.command ? 1 : 0);
+        categoryCounts[cat] = (categoryCounts[cat] || 0) + cnt;
+    }
+
+    const pluginSummary = plugins.getAll().map(p => ({
+        name: p.name || 'unnamed',
+        category: p.category || 'other',
+        commandCount: Array.isArray(p.command) ? p.command.length : (p.command ? 1 : 0),
+        description: p.description || '',
+        owner: Boolean(p.owner),
+        group: Boolean(p.group),
+        premium: Boolean(p.premium)
+    }));
+
+    const memUsage = process.memoryUsage();
+
     res.json({
         status: 'ONLINE',
         name: config.botName,
@@ -111,20 +203,121 @@ app.get('/api/status', (req, res) => {
             online: onlineCount,
             connecting: connectingCount,
             pairing: pairingCount,
-            offline: offlineCount
+            offline: offlineCount,
+            max: sessionManager.maxSessions
         },
         plugins: {
             total: plugins.count(),
             commands: plugins.countCommands(),
-            categories: Object.keys(plugins.getCategories())
+            categories: Object.keys(categoriesMap),
+            categoryCounts,
+            summary: pluginSummary
         },
         system: {
             nodeVersion: process.version,
             platform: process.platform,
             uptime: Math.floor(process.uptime()),
-            memory: Math.round(process.memoryUsage().rss / 1024 / 1024) + ' MB'
+            memory: Math.round(memUsage.rss / 1024 / 1024) + ' MB',
+            memoryBytes: memUsage.rss,
+            heapUsedMb: Math.round(memUsage.heapUsed / 1024 / 1024)
         }
     });
+});
+
+// Web Dashboard authentication status & first-run setup/login
+app.use('/api/auth', limitAdminRequests, (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+});
+
+app.get('/api/auth/status', (req, res) => {
+    const envToken = process.env.API_ADMIN_TOKEN || '';
+    const claimed = envToken ? null : readClaimedAdminAuth();
+    const supplied = getAuthTokenFromRequest(req);
+    let authenticated = false;
+    if (process.env.NODE_ENV === 'test') {
+        authenticated = true;
+    } else if (isValidWebAuthToken(supplied)) {
+        authenticated = true;
+    } else if (envToken && supplied) {
+        const expectedBuffer = Buffer.from(envToken);
+        const suppliedBuffer = Buffer.from(supplied);
+        authenticated = expectedBuffer.length === suppliedBuffer.length && crypto.timingSafeEqual(expectedBuffer, suppliedBuffer);
+    }
+
+    res.json({
+        success: true,
+        configured: Boolean(envToken || claimed),
+        mode: envToken ? 'env' : (claimed ? 'claimed' : 'unconfigured'),
+        authenticated
+    });
+});
+
+app.post('/api/auth/setup', (req, res) => {
+    const envToken = process.env.API_ADMIN_TOKEN || '';
+    if (envToken) {
+        return res.status(409).json({
+            success: false,
+            error: 'API_ADMIN_TOKEN sudah dikonfigurasi di server. Gunakan halaman masuk.'
+        });
+    }
+    if (readClaimedAdminAuth()) {
+        return res.status(409).json({
+            success: false,
+            error: 'Sandi admin sudah dibuat sebelumnya. Gunakan halaman masuk.'
+        });
+    }
+    const password = String(req.body?.password || '').trim();
+    if (password.length < 8) {
+        return res.status(400).json({
+            success: false,
+            error: 'Sandi admin minimal 8 karakter.'
+        });
+    }
+    saveClaimedAdminAuth(password);
+    const token = issueWebAuthToken();
+    return res.json({
+        success: true,
+        token,
+        expiresInMs: WEB_AUTH_TTL_MS,
+        mode: 'claimed'
+    });
+});
+
+app.post('/api/auth/login', (req, res) => {
+    const secret = String(req.body?.secret || req.body?.password || req.body?.token || '').trim();
+    if (!secret) {
+        return res.status(400).json({ success: false, error: 'Masukkan sandi atau token admin.' });
+    }
+    const envToken = process.env.API_ADMIN_TOKEN || '';
+    if (envToken) {
+        const expectedBuffer = Buffer.from(envToken);
+        const suppliedBuffer = Buffer.from(secret);
+        if (expectedBuffer.length !== suppliedBuffer.length || !crypto.timingSafeEqual(expectedBuffer, suppliedBuffer)) {
+            return res.status(401).json({ success: false, error: 'Token admin tidak valid.' });
+        }
+        const token = issueWebAuthToken();
+        return res.json({ success: true, token, expiresInMs: WEB_AUTH_TTL_MS, mode: 'env' });
+    }
+    const claimed = readClaimedAdminAuth();
+    if (!claimed) {
+        return res.status(503).json({
+            success: false,
+            code: 'AUTH_NOT_CONFIGURED',
+            error: 'Belum ada sandi admin. Buat sandi admin pertama kali terlebih dahulu.'
+        });
+    }
+    if (!verifyPasswordAgainstRecord(secret, claimed)) {
+        return res.status(401).json({ success: false, error: 'Sandi admin salah.' });
+    }
+    const token = issueWebAuthToken();
+    return res.json({ success: true, token, expiresInMs: WEB_AUTH_TTL_MS, mode: 'claimed' });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+    const token = getAuthTokenFromRequest(req);
+    if (token) webAuthSessions.delete(token);
+    res.json({ success: true });
 });
 
 // List all sessions

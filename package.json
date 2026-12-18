@@ -4,11 +4,10 @@
   "description": "base bot WhatsApp simple using @itsliaaa/baileys",
   "main": "index.js",
   "type": "commonjs",
-  "packageManager": "pnpm@12.15.0",
   "scripts": {
     "dev": "node ./index.js",
     "start": "node ./index.js",
-    "update:baileys": "pnpm add @itsliaaa/baileys@github:itsliaaa/baileys",
+    "update:baileys": "npm install @itsliaaa/baileys@github:itsliaaa/baileys",
     "build": "node scripts/build.js",
     "lint": "npx eslint index.js control/ core/ lib/ plugins/ telegram/ --quiet",
     "test:static": "npx eslint index.js control/ core/ lib/ plugins/ telegram/ --quiet",
@@ -20,13 +19,7 @@
     "reset:sessions": "node scripts/reset-sessions.js",
     "pack": "node scripts/pack-release.js"
   },
-  "keywords": [
-    "library",
-    "baileys",
-    "NellsBotBase",
-    "itsliaaa",
-    "whatsapp-bot"
-  ],
+  "keywords": ["library", "baileys", "NellsBotBase", "itsliaaa", "whatsapp-bot"],
   "author": "NellsBotBase",
   "license": "MIT",
   "dependencies": {
@@ -61,5 +54,6 @@
     "autocannon": "^7.15.0",
     "eslint": "^8.57.0",
     "jsdom": "^24.0.0"
-  }
+  },
+  "workspaces": ["."]
 }
